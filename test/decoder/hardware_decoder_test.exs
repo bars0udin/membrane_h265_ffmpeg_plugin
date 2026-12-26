@@ -1,0 +1,206 @@
+defmodule Decoder.HardwareDecoderTest do
+  # Reads and writes the application's `:hardware_decoder` setting.
+  use ExUnit.Case, async: false
+  use Membrane.Pipeline
+
+  import ExUnit.CaptureLog
+  import Membrane.Testing.Assertions
+
+  alias Membrane.H265
+  alias Membrane.H265.FFmpeg.Decoder.Native
+  alias Membrane.Testing.Pipeline
+
+  @moduletag :tmp_dir
+
+  setup do
+    on_exit(fn -> Application.delete_env(:membrane_h265_ffmpeg_plugin, :hardware_decoder) end)
+  end
+
+  test "a decoder FFmpeg does not know cannot open" do
+    assert {:error, :nocodec} = Native.create("no_such_decoder")
+  end
+
+  test "a card's decoder that cannot open leaves the output as the processor makes it", ctx do
+    # No NVIDIA card on a test machine: hevc_cuvid is in the build and fails
+    # to open. On a machine with one, NV12 goes on as the same I420.
+    log =
+      capture_log(fn ->
+        assert_reference(decode("60-480p", ctx.tmp_dir, with_decoder("hevc_cuvid")))
+      end)
+
+    # The bundled FFmpeg carries the decoder: it opens, or the card is missing.
+    assert log =~ ~r/Decoding with hevc_cuvid|hevc_cuvid cannot open \(:codec_open\)/
+  end
+
+  test "a named decoder that fails on a frame hands the stream to the processor", ctx do
+    # The JPEG decoder opens, and refuses an H.264 keyframe.
+    log =
+      capture_log(fn ->
+        assert_reference(decode("60-480p", ctx.tmp_dir, with_decoder("mjpeg")))
+      end)
+
+    assert log =~ "Decoding with mjpeg"
+    assert log =~ "mjpeg failed"
+  end
+
+  describe "a card decoder that fails after it started" do
+    # The stand-in decodes as the processor does until it fails, so the
+    # output must equal the reference: no picture lost, none sent twice.
+    test "part way: the processor takes over from the last keyframe", ctx do
+      FailingCard.fail_at({:decode, 30})
+      log = capture_log(fn -> assert_reference(decode("60-480p", ctx.tmp_dir, card())) end)
+      assert log =~ "failing_card failed (:card_failed)"
+      # One card decoder per start: the first stream format keeps it.
+      assert length(Regex.scan(~r/Decoding with failing_card/, log)) == 1
+    end
+
+    test "with the keyframe further back than it keeps, it waits for the next", ctx do
+      # The clip's one keyframe is its first picture, so nothing follows.
+      FailingCard.fail_at({:decode, 30})
+      decoder = %{card() | max_replay: 10}
+
+      capture_log(fn ->
+        {_name, out_path} = decode("60-480p", ctx.tmp_dir, decoder)
+        reference = File.read!(fixture("reference-60-480p.raw"))
+        picture = div(byte_size(reference), 60)
+        out = File.read!(out_path)
+
+        # The pictures sent before the failure, less the few the decoder
+        # still held for reordering, and none after it.
+        assert rem(byte_size(out), picture) == 0
+        assert byte_size(out) in (picture * (29 - 4))..(picture * 29)
+        assert out == binary_part(reference, 0, byte_size(out))
+      end)
+    end
+
+    test "at the end: the processor decodes the pictures it still held", ctx do
+      FailingCard.fail_at(:flush)
+      log = capture_log(fn -> assert_reference(decode("60-480p", ctx.tmp_dir, card())) end)
+      assert log =~ "failing_card failed (:card_failed)"
+    end
+
+    test "after a keyframe that carries no parameter sets", ctx do
+      # Two copies of the clip, the second's keyframe without its VPS, SPS
+      # and PPS, as a parser that does not repeat them sends a later keyframe.
+      clip = File.read!(fixture("input-60-480p.h265"))
+      input = Path.join(ctx.tmp_dir, "twice.h265")
+      File.write!(input, clip <> without_parameter_sets(clip))
+      FailingCard.fail_at({:decode, 90})
+
+      log =
+        capture_log(fn ->
+          {_name, out_path} = decode(input, ctx.tmp_dir, card())
+          reference = File.read!(fixture("reference-60-480p.raw"))
+          assert File.read!(out_path) == reference <> reference
+        end)
+
+      assert log =~ "failing_card failed (:card_failed)"
+    end
+  end
+
+  test "the application setting names the decoder to try first", ctx do
+    Application.put_env(:membrane_h265_ffmpeg_plugin, :hardware_decoder, "mjpeg")
+
+    log =
+      capture_log(fn ->
+        assert_reference(decode("60-480p", ctx.tmp_dir, H265.FFmpeg.Decoder))
+      end)
+
+    assert log =~ "Decoding with mjpeg"
+    # One decoder per start: the first stream format keeps it.
+    assert length(Regex.scan(~r/Decoding with mjpeg/, log)) == 1
+  end
+
+  test "with no decoder named it decodes on the processor alone", ctx do
+    log =
+      capture_log(fn ->
+        assert_reference(decode("60-480p", ctx.tmp_dir, H265.FFmpeg.Decoder))
+      end)
+
+    refute log =~ "Decoding with"
+  end
+
+  # Built at run time, so this file still compiles against an element
+  # without the options.
+  defp with_decoder(name), do: struct(H265.FFmpeg.Decoder, hardware_decoder: name)
+
+  defp card,
+    do: struct(H265.FFmpeg.Decoder, hardware_decoder: "failing_card", native: FailingCard)
+
+  defp fixture(file), do: Path.expand("../fixtures/#{file}", __DIR__)
+
+  # A fixture's name, or a path to an input file.
+  defp decode(name, tmp_dir, decoder) do
+    in_path = if File.exists?(name), do: name, else: fixture("input-#{name}.h265")
+    out_path = Path.join(tmp_dir, "output-#{Path.basename(name)}.raw")
+
+    pid =
+      Pipeline.start_link_supervised!(
+        spec:
+          child(:file_src, %Membrane.File.Source{chunk_size: 40_960, location: in_path})
+          |> child(:parser, %H265.Parser{
+            generate_best_effort_timestamps: %{framerate: {30, 1}}
+          })
+          |> child(:decoder, decoder)
+          |> child(:sink, %Membrane.File.Sink{location: out_path})
+      )
+
+    assert_end_of_stream(pid, :sink, :input, 5_000)
+    Pipeline.terminate(pid)
+    {name, out_path}
+  end
+
+  defp assert_reference({name, out_path}) do
+    assert File.read!(out_path) == File.read!(fixture("reference-#{name}.raw"))
+  end
+
+  defp without_parameter_sets(stream) do
+    [head | nals] = :binary.split(stream, <<0, 0, 1>>, [:global])
+
+    kept =
+      for <<_::1, type::6, _::bitstring>> = nal <- nals,
+          type not in [32, 33, 34],
+          do: <<0, 0, 1>> <> nal
+
+    IO.iodata_to_binary([head | kept])
+  end
+end
+
+defmodule FailingCard do
+  @moduledoc false
+  # Stands in for the native decoder: a named decoder decodes as the
+  # processor's does, then fails on the call `fail_at/1` names.
+  alias Membrane.H265.FFmpeg.Decoder.Native
+
+  def fail_at(call), do: :persistent_term.put(__MODULE__, {call, :counters.new(1, [])})
+
+  def create(""), do: Native.create("")
+
+  def create(_name) do
+    {:ok, ref} = Native.create("")
+    {:ok, {:card, ref}}
+  end
+
+  def decode(payload, pts, dts, shm?, {:card, ref}) do
+    {call, count} = :persistent_term.get(__MODULE__)
+    :counters.add(count, 1, 1)
+
+    if call == {:decode, :counters.get(count, 1)},
+      do: {:error, :card_failed},
+      else: Native.decode(payload, pts, dts, shm?, ref)
+  end
+
+  def decode(payload, pts, dts, shm?, ref), do: Native.decode(payload, pts, dts, shm?, ref)
+
+  def flush(shm?, {:card, ref}) do
+    case :persistent_term.get(__MODULE__) do
+      {:flush, _count} -> {:error, :card_failed}
+      _other -> Native.flush(shm?, ref)
+    end
+  end
+
+  def flush(shm?, ref), do: Native.flush(shm?, ref)
+
+  def get_metadata({:card, ref}), do: Native.get_metadata(ref)
+  def get_metadata(ref), do: Native.get_metadata(ref)
+end

@@ -1,4 +1,5 @@
 #include "decoder.h"
+#include <string.h>
 
 void handle_destroy_state(UnifexEnv *env, State *state) {
   UNIFEX_UNUSED(env);
@@ -8,7 +9,7 @@ void handle_destroy_state(UnifexEnv *env, State *state) {
   }
 }
 
-UNIFEX_TERM create(UnifexEnv *env) {
+UNIFEX_TERM create(UnifexEnv *env, char *decoder_name) {
   UNIFEX_TERM res;
   State *state = unifex_alloc_state(env);
   state->codec_ctx = NULL;
@@ -16,7 +17,11 @@ UNIFEX_TERM create(UnifexEnv *env) {
 #if (LIBAVCODEC_VERSION_MAJOR < 58)
   avcodec_register_all();
 #endif
-  const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_HEVC);
+  // A named decoder (a graphics card's, such as h264_cuvid) is tried by
+  // name; the caller falls back to the default one when it cannot open.
+  int named = decoder_name != NULL && decoder_name[0] != '\0';
+  const AVCodec *codec = named ? avcodec_find_decoder_by_name(decoder_name)
+                               : avcodec_find_decoder(AV_CODEC_ID_HEVC);
   if (!codec) {
     res = create_result_error(env, "nocodec");
     goto exit_create;
@@ -28,6 +33,14 @@ UNIFEX_TERM create(UnifexEnv *env) {
     goto exit_create;
   }
 
+  if (named) {
+    // cuvid holds 4 pictures back unless told otherwise, which a live
+    // camera's newest frame would wait behind. Its timestamps go through its
+    // own 10 MHz clock and come back in this time base.
+    state->codec_ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
+    state->codec_ctx->pkt_timebase = av_make_q(1, 90000);
+  }
+
   if (avcodec_open2(state->codec_ctx, codec, NULL) < 0) {
     res = create_result_error(env, "codec_open");
     goto exit_create;
@@ -37,6 +50,43 @@ UNIFEX_TERM create(UnifexEnv *env) {
 exit_create:
   unifex_release_state(env, state);
   return res;
+}
+
+// What a frame is handed on as. A graphics card's decoder answers NV12,
+// which goes on as I420 so the element's output is the same whichever
+// decoder ran. Any other format of a card's decoder (10-bit P010) is an
+// error, and the element decodes on the processor instead.
+static enum AVPixelFormat output_format(int format) {
+  switch (format) {
+  case AV_PIX_FMT_YUVJ420P:
+  case AV_PIX_FMT_YUV420P:
+  case AV_PIX_FMT_YUVJ422P:
+  case AV_PIX_FMT_YUV422P:
+    return (enum AVPixelFormat)format;
+  case AV_PIX_FMT_NV12:
+    return AV_PIX_FMT_YUV420P;
+  default:
+    return AV_PIX_FMT_NONE;
+  }
+}
+
+static void nv12_to_i420(AVFrame *frame, uint8_t *out) {
+  int width = frame->width, height = frame->height;
+  int chroma_width = (width + 1) / 2, chroma_height = (height + 1) / 2;
+  uint8_t *u = out + width * height;
+  uint8_t *v = u + chroma_width * chroma_height;
+
+  for (int y = 0; y < height; y++) {
+    memcpy(out + y * width, frame->data[0] + y * frame->linesize[0], width);
+  }
+
+  for (int y = 0; y < chroma_height; y++) {
+    const uint8_t *row = frame->data[1] + y * frame->linesize[1];
+    for (int x = 0; x < chroma_width; x++) {
+      u[y * chroma_width + x] = row[2 * x];
+      v[y * chroma_width + x] = row[2 * x + 1];
+    }
+  }
 }
 
 static int get_frames(UnifexEnv *env, AVPacket *pkt,
@@ -67,8 +117,14 @@ static int get_frames(UnifexEnv *env, AVPacket *pkt,
           unifex_realloc(timestamps, (*max_frames) * sizeof(*timestamps));
     }
 
-    size_t payload_size = av_image_get_buffer_size(
-        state->codec_ctx->pix_fmt, frame->width, frame->height, 1);
+    enum AVPixelFormat out_fmt = output_format(frame->format);
+    if (out_fmt == AV_PIX_FMT_NONE) {
+      ret = DECODER_DECODE_ERROR;
+      goto exit_get_frames;
+    }
+
+    size_t payload_size =
+        av_image_get_buffer_size(out_fmt, frame->width, frame->height, 1);
 
     frames[*frame_cnt] = unifex_alloc(sizeof(UnifexPayload));
 
@@ -81,10 +137,14 @@ static int get_frames(UnifexEnv *env, AVPacket *pkt,
     unifex_payload_alloc(env, payload_type, payload_size, frames[*frame_cnt]);
     timestamps[*frame_cnt] = frame->best_effort_timestamp;
 
-    av_image_copy_to_buffer(
-        frames[*frame_cnt]->data, payload_size,
-        (const uint8_t *const *)frame->data, (const int *)frame->linesize,
-        state->codec_ctx->pix_fmt, frame->width, frame->height, 1);
+    if (frame->format == AV_PIX_FMT_NV12) {
+      nv12_to_i420(frame, frames[*frame_cnt]->data);
+    } else {
+      av_image_copy_to_buffer(
+          frames[*frame_cnt]->data, payload_size,
+          (const uint8_t *const *)frame->data, (const int *)frame->linesize,
+          (enum AVPixelFormat)frame->format, frame->width, frame->height, 1);
+    }
 
     (*frame_cnt)++;
 
@@ -187,6 +247,7 @@ UNIFEX_TERM get_metadata(UnifexEnv *env, State *state) {
   switch (state->codec_ctx->pix_fmt) {
   case AV_PIX_FMT_YUVJ420P:
   case AV_PIX_FMT_YUV420P:
+  case AV_PIX_FMT_NV12:
     pix_format = "I420";
     break;
   case AV_PIX_FMT_YUVJ422P:

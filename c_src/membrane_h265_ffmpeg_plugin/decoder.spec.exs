@@ -2,7 +2,7 @@ module Membrane.H265.FFmpeg.Decoder.Native
 
 state_type "State"
 
-spec create() :: {:ok :: label, state} | {:error :: label, reason :: atom}
+spec create(decoder_name :: string) :: {:ok :: label, state} | {:error :: label, reason :: atom}
 
 spec decode(payload, pts :: int64, dts :: int64, use_shm :: bool, state) ::
        {:ok :: label, pts_list :: [int64], frames :: [payload]}
