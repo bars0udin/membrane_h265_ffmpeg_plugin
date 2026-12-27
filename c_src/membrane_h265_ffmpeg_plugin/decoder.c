@@ -41,16 +41,10 @@ UNIFEX_TERM create(UnifexEnv *env, char *decoder_name) {
     state->codec_ctx->pkt_timebase = av_make_q(1, 90000);
   }
 
-  // cuvid keeps 25 pictures on the card by default, 310 MB at 4K. Ten
-  // cover a 4K stream's reference pictures (6 at most at level 5.x) with
-  // room for the one being decoded and the one being handed back.
-  AVDictionary *options = NULL;
-  if (named && strstr(decoder_name, "_cuvid") != NULL) {
-    av_dict_set(&options, "surfaces", "10", 0);
-  }
-  int opened = avcodec_open2(state->codec_ctx, codec, &options);
-  av_dict_free(&options);
-  if (opened < 0) {
+  // cuvid keeps its default 25 pictures. FFmpeg 6.0 never raises that to
+  // what a stream needs, and H.264 allows 16 reference pictures, so a lower
+  // count could draw wrong pictures with no error.
+  if (avcodec_open2(state->codec_ctx, codec, NULL) < 0) {
     res = create_result_error(env, "codec_open");
     goto exit_create;
   }
