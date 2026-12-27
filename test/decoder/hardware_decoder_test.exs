@@ -117,6 +117,24 @@ defmodule Decoder.HardwareDecoderTest do
     assert length(Regex.scan(~r/Decoding with stale_card/, log)) == 2
   end
 
+  test "a card decoder stays open where a stream repeats the same parameter sets", ctx do
+    # One encode joined to itself: the second keyframe repeats the first
+    # one's parameter sets byte for byte, so the card decoder carries on.
+    once = File.read!(fixture("input-60-480p.h265"))
+    input = Path.join(ctx.tmp_dir, "twice.h265")
+    File.write!(input, once <> once)
+    {_name, expected} = decode(input, ctx.tmp_dir, H265.FFmpeg.Decoder)
+    expected = File.read!(expected)
+
+    log =
+      capture_log(fn ->
+        {_name, out_path} = decode(input, ctx.tmp_dir, stale_card())
+        assert File.read!(out_path) == expected
+      end)
+
+    assert length(Regex.scan(~r/Decoding with stale_card/, log)) == 1
+  end
+
   test "the application setting names the decoder to try first", ctx do
     Application.put_env(:membrane_h265_ffmpeg_plugin, :hardware_decoder, "mjpeg")
 
