@@ -175,12 +175,6 @@ defmodule Membrane.H265.FFmpeg.Decoder do
   end
 
   @impl true
-  def handle_info(:collect, _ctx, state) do
-    :erlang.garbage_collect()
-    {[], state}
-  end
-
-  @impl true
   def handle_stream_format(:input, _stream_format, _ctx, state) do
     # only redeclaring decoder - new stream_format will be generated in handle_process, after decoding key_frame
     state = %{state | replay: [], replay_size: 0, parameter_sets: %{}, waiting_keyframe?: false}
@@ -222,6 +216,7 @@ defmodule Membrane.H265.FFmpeg.Decoder do
       "#{state.hardware_decoder} failed (#{inspect(reason)}), decoding on the processor"
     )
 
+    :ok = state.native.destroy(state.decoder_ref)
     %{software(state) | format_changed?: true, hardware_decoder: nil, drop_until: state.last_pts}
   end
 
@@ -338,9 +333,9 @@ defmodule Membrane.H265.FFmpeg.Decoder do
 
   defp new_parameter_sets?(_state, _buffer), do: false
 
-  # Passes on the pictures the card decoder still holds, then opens a new
-  # one. The old decoder's card memory goes at the collection `:collect`
-  # asks for: until this callback returns, Membrane still holds the old state.
+  # Passes on the pictures the card decoder still holds, frees it, then opens
+  # a new one. A card shared with other work may have room for one decoder
+  # only, and a collection would free the old one too late.
   defp start_card_again(state, ctx) do
     case flush(state) do
       {:ok, frames} ->
@@ -350,8 +345,8 @@ defmodule Membrane.H265.FFmpeg.Decoder do
           "#{state.hardware_decoder} starts again: the stream's parameter sets changed"
         )
 
+        :ok = state.native.destroy(state.decoder_ref)
         state = open(%{state | decoder_ref: nil, replay: [], replay_size: 0})
-        send(self(), :collect)
         {actions, %{state | format_changed?: true}}
 
       {:error, reason} ->

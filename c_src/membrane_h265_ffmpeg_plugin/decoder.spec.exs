@@ -16,4 +16,6 @@ spec get_metadata(state) ::
        {:ok :: label, width :: int, height :: int, pix_fmt :: atom}
        | {:error :: label, :pix_fmt :: label}
 
-dirty :cpu, decode: 5, flush: 2
+spec destroy(state) :: :ok :: label
+
+dirty :cpu, decode: 5, flush: 2, destroy: 1
