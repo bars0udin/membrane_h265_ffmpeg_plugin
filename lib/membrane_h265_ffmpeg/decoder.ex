@@ -145,6 +145,16 @@ defmodule Membrane.H265.FFmpeg.Decoder do
   end
 
   def handle_buffer(:input, buffer, ctx, state) do
+    if new_parameter_sets?(state, buffer) do
+      {flushed, state} = start_card_again(state, ctx)
+      {actions, state} = decode_buffer(buffer, ctx, state)
+      {flushed ++ actions, state}
+    else
+      decode_buffer(buffer, ctx, state)
+    end
+  end
+
+  defp decode_buffer(buffer, ctx, state) do
     state = remember(state, buffer)
 
     case decode(%{state | decoded?: true}, buffer) do
@@ -307,6 +317,43 @@ defmodule Membrane.H265.FFmpeg.Decoder do
 
       true ->
         %{state | replay: [buffer | state.replay], replay_size: state.replay_size + 1}
+    end
+  end
+
+  # A keyframe whose VPS, SPS or PPS differs from the one the card decoder
+  # was given: an encoder restarted, or clips were joined. A card decoder can
+  # keep decoding with the old one and send noise, so it starts again there.
+  defp new_parameter_sets?(%{hardware?: true, decoded?: true} = state, buffer) do
+    keyframe?(buffer) and
+      Enum.any?(find_parameter_sets(buffer.payload), fn {type, nal} ->
+        Map.get(state.parameter_sets, type, nal) != nal
+      end)
+  end
+
+  defp new_parameter_sets?(_state, _buffer), do: false
+
+  # Passes on the pictures the card decoder still holds, then opens a new
+  # one. The old decoder's card memory goes when this process collects it.
+  defp start_card_again(state, ctx) do
+    case flush(state) do
+      {:ok, frames} ->
+        {actions, state} = output(frames, ctx, state)
+
+        Membrane.Logger.info(
+          "#{state.hardware_decoder} starts again: the stream's parameter sets changed"
+        )
+
+        state = open(%{state | decoder_ref: nil, replay: [], replay_size: 0})
+        :erlang.garbage_collect()
+        {actions, state}
+
+      {:error, reason} ->
+        state = fall_back(state, reason)
+
+        case replay(state) do
+          {:ok, frames} -> output(frames, ctx, state)
+          :none -> {[], state}
+        end
     end
   end
 

@@ -98,6 +98,25 @@ defmodule Decoder.HardwareDecoderTest do
     end
   end
 
+  test "a card decoder that keeps the first parameter sets it saw starts again where they change",
+       ctx do
+    # Two encodes joined, the second with its own PPS under the same id, as a
+    # camera's encoder restart or a joined clip sends. The stand-in decodes
+    # every picture with the first parameter sets it saw, which turns the
+    # second encode's pictures to noise unless the element opens a new one.
+    input = fixture("input-60-240p-new-pps.h265")
+    {_name, expected} = decode(input, ctx.tmp_dir, H265.FFmpeg.Decoder)
+    expected = File.read!(expected)
+
+    log =
+      capture_log(fn ->
+        {_name, out_path} = decode(input, ctx.tmp_dir, stale_card())
+        assert File.read!(out_path) == expected
+      end)
+
+    assert length(Regex.scan(~r/Decoding with stale_card/, log)) == 2
+  end
+
   test "the application setting names the decoder to try first", ctx do
     Application.put_env(:membrane_h265_ffmpeg_plugin, :hardware_decoder, "mjpeg")
 
@@ -126,6 +145,9 @@ defmodule Decoder.HardwareDecoderTest do
 
   defp card,
     do: struct(H265.FFmpeg.Decoder, hardware_decoder: "failing_card", native: FailingCard)
+
+  defp stale_card,
+    do: struct(H265.FFmpeg.Decoder, hardware_decoder: "stale_card", native: StaleCard)
 
   defp fixture(file), do: Path.expand("../fixtures/#{file}", __DIR__)
 
@@ -203,4 +225,54 @@ defmodule FailingCard do
 
   def get_metadata({:card, ref}), do: Native.get_metadata(ref)
   def get_metadata(ref), do: Native.get_metadata(ref)
+end
+
+defmodule StaleCard do
+  @moduledoc false
+  # Stands in for a card decoder that keeps the first VPS, SPS and PPS it was
+  # given: later ones never reach the processor's decoder underneath.
+  alias Membrane.H265.FFmpeg.Decoder.Native
+
+  def create(""), do: Native.create("")
+
+  def create(_name) do
+    {:ok, ref} = Native.create("")
+    {:ok, {:stale, ref, :atomics.new(1, [])}}
+  end
+
+  def decode(payload, pts, dts, shm?, {:stale, ref, seen}) do
+    sets? = parameter_sets?(payload)
+
+    payload =
+      if sets? and :atomics.get(seen, 1) == 1, do: without_parameter_sets(payload), else: payload
+
+    if sets?, do: :atomics.put(seen, 1, 1)
+    Native.decode(payload, pts, dts, shm?, ref)
+  end
+
+  def decode(payload, pts, dts, shm?, ref), do: Native.decode(payload, pts, dts, shm?, ref)
+
+  def flush(shm?, {:stale, ref, _seen}), do: Native.flush(shm?, ref)
+  def flush(shm?, ref), do: Native.flush(shm?, ref)
+
+  def get_metadata({:stale, ref, _seen}), do: Native.get_metadata(ref)
+  def get_metadata(ref), do: Native.get_metadata(ref)
+
+  defp parameter_sets?(payload),
+    do:
+      Enum.any?(
+        nal_units(payload),
+        &match?(<<_::1, type::6, _::bitstring>> when type in [32, 33, 34], &1)
+      )
+
+  defp without_parameter_sets(payload) do
+    for <<_::1, type::6, _::bitstring>> = nal <- nal_units(payload),
+        type not in [32, 33, 34],
+        into: "",
+        do: <<0, 0, 0, 1>> <> nal
+  end
+
+  defp nal_units(payload) do
+    payload |> :binary.split(<<0, 0, 1>>, [:global]) |> Enum.drop(1) |> Enum.reject(&(&1 == ""))
+  end
 end
